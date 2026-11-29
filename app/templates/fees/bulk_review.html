@@ -118,9 +118,15 @@
             {% for d in installment_dates %}
             <span class="badge" style="background:#e8f0ff;color:#1a3a5c;font-size:12px;font-weight:600">
               القسط {{ loop.index }} — {{ d.strftime('%Y/%m/%d') }}
+              {% if manual_amounts is not none %}
+              — {{ '{:,.2f}'.format(manual_amounts[loop.index0]) }} د.ع
+              {% endif %}
             </span>
             {% endfor %}
           </div>
+          {% if manual_amounts is not none %}
+          <div class="mt-2">مجموع الأقساط لكل طالب: {{ '{:,.2f}'.format(manual_amounts|sum) }} د.ع</div>
+          {% endif %}
         </div>
       </div>
       {% endif %}

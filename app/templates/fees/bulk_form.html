@@ -191,6 +191,16 @@
             </div>
 
             <!-- ── Notes ────────────────────────────────────────────────── -->
+            <div class="col-md-6">
+              <label class="form-label d-block">مبالغ الأقساط</label>
+              <div class="form-check mt-2">
+                <input class="form-check-input" type="checkbox" name="manual_installments"
+                       id="manualInstToggle" value="1">
+                <label class="form-check-label" for="manualInstToggle">
+                  إدخال مبالغ الأقساط يدوياً
+                </label>
+              </div>
+            </div>
             <div class="col-12">
               <label class="form-label">ملاحظات</label>
               <textarea name="notes" class="form-control" rows="2"></textarea>
@@ -203,6 +213,8 @@
               <i class="bi bi-calendar3 me-1"></i>تواريخ استحقاق الأقساط
             </div>
             <div id="instDates" class="row g-2"></div>
+            <div id="instSumRow" class="alert py-2 px-3 mt-3 mb-0 d-none"
+                 role="status" dir="rtl"></div>
           </div>
 
           <!-- Submit -->
@@ -560,6 +572,10 @@ document.getElementById('bulkForm').addEventListener('submit', function (e) {
   selWarn.style.display = 'none';
   document.getElementById('studentIdsInput').value =
     Array.from(sel.keys()).join(',');
+  if (manualInstToggle.checked && !calcNet()) {
+    e.preventDefault();
+    document.getElementById('instSumRow').scrollIntoView({ block: 'center' });
+  }
 });
 
 /* ── Initialise cascade stages ────────────────────────────────────────────── */
@@ -676,6 +692,13 @@ function calcNet() {
   if (isPct) {
     const pct = Math.min(100, Math.max(0, val));
     discount = Math.round(total * pct) / 100;   // integer IQD rounding
+    // Match Decimal's half-even rounding for the manual schedule comparison.
+    if (manualInstToggle.checked && Number.isSafeInteger(Math.round(total * 100))) {
+      const scaled = BigInt(Math.round(total * 100)) * BigInt(Math.round(pct * 100));
+      const cents = scaled / 10000n;
+      const remainder = scaled % 10000n;
+      discount = Number(cents + (remainder > 5000n || (remainder === 5000n && cents % 2n !== 0n) ? 1n : 0n)) / 100;
+    }
     document.getElementById('calcDiscountAmount').textContent =
       discount.toLocaleString('ar-IQ') + ' د.ع';
   } else {
@@ -686,7 +709,47 @@ function calcNet() {
   document.getElementById('netAmount').textContent =
     (net >= 0 ? net : 0).toLocaleString('ar-IQ') + ' د.ع';
   updateAmountInWords();
+  return !manualInstToggle.checked || updateInstallmentSum(net);
 }
+
+const manualInstToggle = document.getElementById('manualInstToggle');
+
+function updateInstallmentSum(net) {
+  const sum = Array.from(document.querySelectorAll('#instDates .inst-amount'))
+    .reduce((cents, input) => cents + Math.round(Number(input.value) * 100), 0);
+  const row = document.getElementById('instSumRow');
+  const diff = Math.round(net * 100) - sum;
+  const format = cents => (cents / 100).toLocaleString('ar-IQ');
+  row.classList.remove('d-none');
+  row.classList.toggle('alert-success', diff === 0);
+  row.classList.toggle('alert-warning', diff !== 0);
+  row.textContent = 'مجموع الأقساط: ' + format(sum) + ' د.ع — الفرق عن الصافي: ' + format(diff) + ' د.ع';
+  return diff === 0;
+}
+
+function refreshManualAmounts() {
+  if (!manualInstToggle.checked) {
+    document.querySelectorAll('#instDates .inst-amount').forEach(input => input.remove());
+    document.getElementById('instSumRow').classList.add('d-none');
+    return;
+  }
+  document.querySelectorAll('#instDates input[type="date"]').forEach((dateInput, index) => {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.name = 'installment_amount_' + (index + 1);
+    input.min = '0';
+    input.step = '0.01';
+    input.required = true;
+    input.className = 'form-control form-control-sm mt-1 inst-amount';
+    input.placeholder = 'مبلغ القسط ' + (index + 1);
+    input.setAttribute('aria-label', input.placeholder);
+    input.addEventListener('input', calcNet);
+    dateInput.after(input);
+  });
+  calcNet();
+}
+
+manualInstToggle.addEventListener('change', refreshManualAmounts);
 
 function renderInstDates() {
   const n   = parseInt(document.getElementById('numInst').value);
@@ -703,6 +766,7 @@ function renderInstDates() {
         <input type="date" name="due_date_${i}" class="form-control form-control-sm" value="${iso}" required>
       </div>`;
   }
+  if (manualInstToggle.checked) refreshManualAmounts();
 }
 
 renderInstDates();

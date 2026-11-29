@@ -1887,7 +1887,16 @@ def bulk_create():
         return render_template('fees/bulk_form.html', fee_types=fee_types, years=years), 400
 
     # ── Validate installments ─────────────────────────────────────────────────
-    num_inst = max(1, min(12, int(request.form.get('num_installments', 1) or 1)))
+    manual_amounts = None
+    if request.form.get('manual_installments'):
+        try:
+            manual_amounts = parse_manual_installment_amounts(request.form, net_amount=net_amount)
+        except (ValueError, ArithmeticError) as exc:
+            flash(str(exc) if isinstance(exc, FeeValidationError)
+                  else 'بيانات الأقساط اليدوية غير صالحة.', 'danger')
+            return render_template('fees/bulk_form.html', fee_types=fee_types, years=years), 400
+
+    num_inst = _form_num_installments(request.form)
     installment_dates = []
     for i in range(1, num_inst + 1):
         due_str = request.form.get(f'due_date_{i}')
@@ -1958,6 +1967,10 @@ def bulk_create():
     }
     for i, d in enumerate(installment_dates, 1):
         passthrough[f'due_date_{i}'] = d.isoformat()
+    if manual_amounts is not None:
+        passthrough['manual_installments'] = '1'
+        for i, amount in enumerate(manual_amounts, 1):
+            passthrough[f'installment_amount_{i}'] = str(amount)
 
     # ── PREVIEW step ──────────────────────────────────────────────────────────
     if action == 'preview':
@@ -1973,6 +1986,7 @@ def bulk_create():
             net_amount=float(net_amount),
             num_inst=num_inst,
             installment_dates=installment_dates,
+            manual_amounts=manual_amounts,
             total_financial_value=float(net_amount) * len(eligible_students),
             passthrough=passthrough,
             eligible_ids=','.join(str(s.id) for s in eligible_students),
@@ -2008,13 +2022,14 @@ def bulk_create():
                 continue
 
             persist_fee_record(
-                request.form,
+                passthrough if manual_amounts is not None else request.form,
                 school=school,
                 student_id=student.id,
                 fee_type_id=selected_fee_type_id,
                 academic_year_id=selected_year_id,
                 total_amount=total_amount,
                 discount=discount,
+                installment_amounts=manual_amounts,
             )
             created_ids.append(student.id)
             created_count += 1
