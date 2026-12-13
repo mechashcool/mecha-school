@@ -113,6 +113,118 @@ configured, uploads are stored locally and returned as `/media/uploads/...` URLs
 | 404 | (various) | Record not found or access denied |
 | 429 | `LOGIN_LOCKED` | Login throttle active — includes `remaining_seconds`, `locked_until` |
 
+### Opt-in managed mobile sessions (protocol 1)
+
+Login and legacy conversion negotiate with `X-Mobile-Session-Protocol: 1`.
+The server also requires the relevant flag and a server-side user-ID allowlist.
+If ineligible, login and refresh use the existing response contract. Legacy
+refresh tokens still expire after 30 days. A successful managed login retains
+the existing user, school, employee, and children data and adds
+`session_protocol: 1` and `session_id`.
+
+For managed refresh or legacy conversion:
+
+```http
+POST /api/mobile/v1/auth/refresh
+Authorization: Bearer REFRESH_PLACEHOLDER
+X-Mobile-Session-Protocol: 1
+Idempotency-Key: OPERATION_PLACEHOLDER
+```
+
+`Idempotency-Key` is 32 random bytes encoded as canonical, unpadded base64url
+(43 characters). The text above is only a placeholder. Persist the key
+alongside the submitted pair and local session generation **before sending**.
+After a timeout, a lost response, or uncertain secure-storage write, reread
+storage. Retry the same predecessor with the same operation key if its pair
+is still current. Do not generate a new key for a retry. Durably replace both
+credentials and clear the pending operation together. Generate a new key for
+the next refresh. Coordinate across clients and isolates that share storage.
+Use `session_id` and local generation to ignore responses for replaced sessions.
+
+```json
+{"ok":true,"access_token":"ACCESS_PLACEHOLDER","refresh_token":"NEXT_REFRESH_PLACEHOLDER","token_type":"Bearer","expires_in":3600,"session_protocol":1,"session_id":"SESSION_PLACEHOLDER"}
+```
+
+`expires_in` is the remaining whole seconds at response time. It can be below
+86400, including on replay. Account/client eligibility affects only issuance
+and initial conversion, never an existing managed session. A legacy refresh
+response has only `ok`, `access_token`, `token_type`, and `expires_in`.
+
+- On `401 token_expired` from a resource, try refresh with the active pair.
+  A confirmed `401` on refresh is terminal for the matching local pair unless
+  another request has already saved a newer pair. Recognized details in
+  `code` include `refresh_expired`, `session_idle_expired`,
+  `session_absolute_expired`, `session_revoked`, `credentials_changed`, and
+  `refresh_rejected`. When JWT expiry is detected before a session lookup,
+  the server returns the generic credential-expiry detail.
+- Network errors, `429`, and `5xx` preserve the pair and pending operation.
+  Retry with backoff and honor `Retry-After` when present.
+  `409 refresh_retry` with `operation_conflict` means the key was submitted
+  against its own successor. Reread shared storage and use a new operation
+  only after confirming that successor is durably stored and current.
+  `400 invalid_operation_id` is a protocol error, independent of session validity.
+- `POST /auth/logout` with the managed access Bearer revokes the signed
+  session. If access has expired, the current managed refresh Bearer can
+  authorize that same request. No operation key is required. Include the
+  matching `fcm_token` where available. The response is
+  `{"ok":true,"message":"logged_out"}`. Offline local logout remains possible;
+  server revocation requires an authorized request to arrive. A preexisting
+  web or cookie-API session is independent of this JWT revocation.
+- FCM removal is scoped to the registration's user and managed session.
+  Older registration requests cannot claim newer managed registrations.
+  Treat `409 device_registration_stale` as a registration conflict, not an
+  authentication failure. When deliberately returning to an older saved
+  account/session, use a fresh FCM token or a fresh managed login if required.
+  Legacy registration requests cannot take over managed-owned FCM tokens.
+  A client reverting to legacy after using managed sessions may need a fresh
+  FCM registration token before it can receive notifications again.
+
+#### Configuration and rollout
+
+Apply Alembic revision `ms1a9c24f365` (parent `x5y7z9a1b3c4`) before serving the
+new application code. The revision adds nullable columns, a table, indexes
+and a PostgreSQL trigger. There is no backfill. In an approved rollout,
+validate the actual database revision, rehearse on an isolated copy, and use
+a low-traffic window and a bounded DDL lock wait for changes to `users` and
+`mobile_device_tokens`. Complete the application rollout before opt-in.
+
+- `MOBILE_SESSION_ISSUANCE_ENABLED`, `MOBILE_SESSION_CONVERSION_ENABLED`, and
+  `MOBILE_LEGACY_INVALIDATION_ENABLED` default off. Each accepts `1`.
+  `MOBILE_SESSION_ELIGIBLE_USER_IDS` is a comma-separated empty-by-default
+  allowlist for new issuance and conversion. Legacy invalidation is a
+  separate policy switch. Managed and converted sessions always enforce
+  account invalidation.
+- Provision `MOBILE_SESSION_RECOVERY_KEYS` via secret configuration as a
+  JSON object mapping key IDs to base64url-encoded 32-byte AES keys. Set
+  `MOBILE_SESSION_RECOVERY_KEY_ID` to the active entry. Distribute the keyring
+  to every worker before changing the active ID. Keep previous keys through
+  the longest permitted replay window. These keys are separate from JWT
+  signing keys. Keep keys, operation IDs, credentials and ciphertext out of
+  diagnostics and HTTP/proxy logs.
+- Set `MOBILE_SESSION_RECOVERY_SECONDS=86400` in the approved deployment
+  environment for the 24-hour maximum. The application fallback when unset
+  remains `900` seconds. This setting does not enable managed issuance,
+  conversion, or legacy invalidation. Recovery ends earlier if the
+  predecessor or successor access credential expires or the session
+  reaches its idle or absolute deadline. Account or session revocation and
+  advancement past the successor generation also prevent recovery.
+  Only the original operation can recover its committed successor.
+  A lost response after the effective deadline may require signing in again.
+- Conversion uses the signed legacy refresh `iat` as the original session
+  date. The consumed credential's fingerprint survives until its original
+  expiry. Identical legacy JWTs produced for the same account in one second
+  are indistinguishable; only one conversion can win. A second device may
+  need a separate login. Already-expired credentials cannot convert.
+- Disable issuance and conversion to stop expansion. Keep the additive schema,
+  both validators, recovery keyring, and managed refresh/logout in the rollback
+  build. Returning straight to the pre-feature build after managed issuance is
+  unsafe. Do not downgrade the schema as emergency rollback.
+- Use an approved, bounded maintenance batch to clear recovery fields after
+  `recovery_expires_at` and purge expired/revoked rows after retention, always
+  preserving rows with `legacy_expires_at > now()`. The FCM ownership watermark
+  lives on the registration so purging a session row does not let a stale
+  device claim its token. No recurring worker is installed.
+
 ---
 
 ## 1. Authentication

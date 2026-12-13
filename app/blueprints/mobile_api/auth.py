@@ -2,24 +2,50 @@
 Mobile API — Authentication
 ===========================
 POST /api/mobile/v1/auth/login    issue access + refresh tokens
-POST /api/mobile/v1/auth/refresh  issue new access token (send refresh token)
-POST /api/mobile/v1/auth/logout   stateless; optionally unregisters this device's FCM token
+POST /api/mobile/v1/auth/refresh  refresh legacy or managed credentials
+POST /api/mobile/v1/auth/logout   revoke a managed session and optionally unregister FCM
 """
 import datetime
 
-from flask import g, jsonify, request
+from flask import current_app, g, jsonify, request
+from flask_login import login_user
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.models import db, User, Employee, MobileDeviceToken
+from app.models import db, User, Employee
+from app.services import mobile_auth_sessions as sessions
+from app.services import mobile_device_ownership as devices
 from app.utils.login_throttle import check_lockout, record_failed_attempt, reset_attempts, format_wait_ar
 from app.utils.ratelimit import limiter, LOGIN_RATE_LIMIT
-from .utils import (encode_token, institution_identity, jwt_required, ok, err,
-                    photo_url, release_legacy_device_token, submitted_fcm_token,
-                    unregister_device_token)
+from app.utils.scoping import set_mobile_request_scope
+from .utils import (bearer_credential, institution_identity, jwt_required, ok, err,
+                    photo_url, submitted_fcm_token)
 from app.utils.student_display_photo import student_display_value
 from app.utils.employee_display_photo import employee_display_value
 
 # Circular import guard — routes are registered by __init__.py after the bp is created
 from . import mobile_api_bp
+
+
+@mobile_api_bp.errorhandler(sessions.AuthFailure)
+def mobile_auth_failure(exc):
+    db.session.rollback()
+    body = {'ok': False, 'error': exc.error}
+    if exc.code is not None:
+        body['code'] = exc.code
+    return jsonify(body), exc.status
+
+
+@mobile_api_bp.errorhandler(SQLAlchemyError)
+def mobile_database_failure(exc):
+    db.session.rollback()
+    current_app.logger.warning('Mobile database operation failed (%s)', type(exc).__name__)
+    return err('temporarily_unavailable', 503)
+
+
+def _credential_response(**fields):
+    response = ok(**fields)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -116,11 +142,12 @@ def login():
     if locked:
         return _lockout_response(wait_seconds)
 
-    user = User.query.filter(
+    user = User.query.execution_options(bypass_tenant_scope=True).filter(
         (User.username == identifier) | (User.email == identifier)
     ).first()
 
-    if not user or not user.check_password(password):
+    verified_hash = user.password_hash if user else None
+    if not user or verified_hash == '!' or not user.check_password(password):
         # Record against (IP, identifier) regardless of whether the username
         # exists — same counter, same error, prevents username enumeration.
         record_failed_attempt(ip, identifier)
@@ -139,16 +166,27 @@ def login():
     if not user.is_active:
         return err('account_disabled', 401)
 
+    user = sessions.lock_account(user.id)
+    if user.password_hash != verified_hash:
+        return err('invalid_credentials', 401)
     role_name = user.role.name if user.role else None
-    if role_name not in ('parent', 'teacher', 'investor_viewer', 'driver'):
+    if role_name not in sessions.MOBILE_ROLES:
         return err('role_not_supported — mobile API supports parent, teacher, and investor roles only', 403)
 
-    # Record last login
-    user.last_login = datetime.datetime.utcnow()
+    g._login_user = user
+    set_mobile_request_scope(user)
+    now = sessions.now_utc()
+    user.last_login = now.replace(tzinfo=None)
+    protocol = request.headers.get('X-Mobile-Session-Protocol')
+    if sessions.eligible(user, 'MOBILE_SESSION_ISSUANCE_ENABLED', protocol):
+        pair = sessions.start_session(user, now)
+        legacy_fields = None
+    else:
+        pair = None
+        legacy_fields = dict(access_token=sessions.encode_token(user, 'access', now=now),
+                             refresh_token=sessions.encode_token(user, 'refresh', now=now),
+                             token_type='Bearer', expires_in=86400)
     db.session.commit()
-
-    access_token  = encode_token(user, 'access')
-    refresh_token = encode_token(user, 'refresh')
 
     # Role-specific extras
     children = None
@@ -178,11 +216,8 @@ def login():
                 'photo':       photo_url(employee_display_value(emp)),
             }
 
-    return ok(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type='Bearer',
-        expires_in=86400,
+    return _credential_response(
+        **(sessions.pair_fields(pair) if pair is not None else legacy_fields),
         user=_user_payload(user),
         school=_school_payload(user.school),
         children=children,
@@ -195,106 +230,58 @@ def login():
 @mobile_api_bp.route('/auth/register-device', methods=['POST'])
 @jwt_required()
 def register_device():
-    """
-    Register or refresh an FCM device token for the authenticated user.
-
-    Request body (JSON):
-      {
-        "fcm_token":   "<Firebase Cloud Messaging token>",   required
-        "platform":    "android" | "ios" | "web",            optional — default "android"
-        "device_name": "Samsung Galaxy S24"                  optional — free text label
-      }
-
-    Behaviour:
-      • Token already registered to THIS user  → touch last_seen_at, update
-        platform/device_name, re-activate.
-      • Token registered to a DIFFERENT user   → reassign to current user
-        (covers app reinstall / device handover scenarios).
-      • Token not seen before                  → create a new row.
-
-    Also writes the token to User.device_token so the existing FCM notification
-    service (which reads that field) keeps working without changes.
-    """
-    user    = g.mobile_user
     payload = request.get_json(silent=True) or {}
-    token   = (payload.get('fcm_token') or '').strip()
-
+    token = submitted_fcm_token(payload)
     if not token:
         return err('fcm_token is required')
 
-    platform    = (payload.get('platform')    or 'android').strip()[:20]
+    user, session, _ = sessions.locked_identity(g.mobile_user.id, g.mobile_session_id, g.mobile_payload)
+    platform = (payload.get('platform') or 'android').strip()[:20]
     device_name = (payload.get('device_name') or '').strip()[:200] or None
-
-    existing = MobileDeviceToken.query.filter_by(fcm_token=token).first()
-
-    if existing:
-        # Reassign if owned by a different user (device transfer / reinstall)
-        if existing.user_id != user.id:
-            existing.user_id   = user.id
-            existing.school_id = user.school_id
-        existing.platform    = platform
-        existing.device_name = device_name
-        existing.touch()
-    else:
-        existing = MobileDeviceToken(
-            user_id     = user.id,
-            school_id   = user.school_id,
-            fcm_token   = token,
-            platform    = platform,
-            device_name = device_name,
-        )
-        db.session.add(existing)
-
-    # Keep legacy single-token field in sync so existing notification service
-    # works, and take it off any previous account on this same installation.
-    user.device_token = token
-    release_legacy_device_token(user, token)
-
+    row = devices.register(user, session, token, platform=platform, device_name=device_name)
+    device = {'platform': row.platform, 'device_name': row.device_name,
+              'last_seen_at': row.last_seen_at.isoformat()} if row is not None else None
     db.session.commit()
+    return ok(message='device_registered', device=device)
 
-    return ok(
-        message='device_registered',
-        device={
-            'platform':     existing.platform,
-            'device_name':  existing.device_name,
-            'last_seen_at': existing.last_seen_at.isoformat() if existing.last_seen_at else None,
-        },
-    )
-
-
-# ─── Token refresh ────────────────────────────────────────────────────────────
 
 @mobile_api_bp.route('/auth/refresh', methods=['POST'])
 @limiter.limit(LOGIN_RATE_LIMIT)
-@jwt_required('refresh')
 def refresh():
-    """
-    Authorization: Bearer <refresh_token>
-    Returns a fresh access token. The refresh token itself is unchanged.
-    """
-    new_access = encode_token(g.mobile_user, 'access')
-    return ok(
-        access_token=new_access,
-        token_type='Bearer',
-        expires_in=86400,
-    )
+    raw, payload, user_id, sid = bearer_credential('refresh')
+    operation = request.headers.get('Idempotency-Key')
+    user, session, now = sessions.locked_identity(user_id, sid, payload)
+    if session is not None:
+        pair = sessions.rotate(user, session, raw, payload, operation, now)
+        db.session.commit()
+        return _credential_response(**sessions.pair_fields(pair))
 
+    result = sessions.convert_or_refresh(user, raw, payload, operation,
+                                         request.headers.get('X-Mobile-Session-Protocol'))
+    if 'session_id' not in result:
+        set_mobile_request_scope(user)
+    db.session.commit()
+    if 'session_id' not in result:
+        # Preserve the existing Flask-Login bridge for legacy refresh consumers.
+        login_user(user, remember=False)
+        return _credential_response(**result)
+    return _credential_response(**sessions.pair_fields(result))
 
-# ─── Logout ───────────────────────────────────────────────────────────────────
 
 @mobile_api_bp.route('/auth/logout', methods=['POST'])
-@jwt_required()
 def logout():
-    """
-    Stateless logout. The client must discard both tokens.
-
-    Optional body: { "fcm_token": "..." } ('device_token' also accepted) —
-    unregisters exactly that token for the authenticated user, the same as
-    DELETE /me/device-token. Without a token nothing changes server-side.
-    JWTs are not revoked; add a token blacklist table here if ever needed.
-    """
+    """Revoke one managed session or perform the existing stateless logout."""
+    raw, payload, user_id, sid = bearer_credential('access', 'refresh')
+    if sid is None and payload['type'] != 'access':
+        raise sessions.AuthFailure('wrong_token_type')
+    user, session, now = sessions.locked_identity(user_id, sid, payload)
+    g._login_user = user
+    set_mobile_request_scope(user)
+    if session is not None:
+        sessions.revoke(session, payload, raw, now)
     token = submitted_fcm_token(request.get_json(silent=True))
-    if token:
-        unregister_device_token(g.mobile_user, token)
-        db.session.commit()
+    devices.unregister(user, session, token)
+    db.session.commit()
+    if session is None:
+        login_user(user, remember=False)
     return ok(message='logged_out')

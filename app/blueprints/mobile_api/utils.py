@@ -1,51 +1,27 @@
 """
 Mobile API — JWT utilities and shared helpers.
 
-Token design:
-  access  token — 24 h — used on every protected request
-  refresh token — 30 d — used only to get a new access token
-
-Payload keys: sub (user_id), school_id, role, type, iat, exp
-
-ORM tenant scoping: after validating the token we call flask_login.login_user()
-so current_user is set for the request. This lets the existing ORM scoping
-middleware (app/utils/scoping.py) work transparently — no bypass needed.
+Legacy and managed auth set current_user and the server-derived ORM scope only
+after validating the Bearer credential. Managed auth does not log into the web
+session.
 """
-import datetime
 from functools import wraps
 
-import jwt as pyjwt
 from flask import current_app, g, jsonify, request, url_for
 from flask_login import login_user
-from sqlalchemy.orm import joinedload
 
-from app.models import User, db
+from app.services.mobile_auth_sessions import AuthFailure, authenticate, credential
+from app.services.mobile_auth_sessions import decode_token as decode_token, encode_token as encode_token
 
 
 # ─── Token helpers ────────────────────────────────────────────────────────────
 
-def _secret() -> str:
-    return current_app.config.get('JWT_SECRET_KEY') or current_app.config['SECRET_KEY']
-
-
-def encode_token(user: User, token_type: str = 'access') -> str:
-    """Issue a signed HS256 JWT for the given user."""
-    now = datetime.datetime.utcnow()
-    ttl = datetime.timedelta(days=30) if token_type == 'refresh' else datetime.timedelta(hours=24)
-    payload = {
-        'sub':       str(user.id),   # JWT spec requires sub to be a string
-        'school_id': user.school_id,
-        'role':      user.role.name if user.role else None,
-        'type':      token_type,
-        'iat':       now,
-        'exp':       now + ttl,
-    }
-    return pyjwt.encode(payload, _secret(), algorithm='HS256')
-
-
-def decode_token(raw: str) -> dict:
-    """Decode and validate a JWT. Raises pyjwt.exceptions.* on failure."""
-    return pyjwt.decode(raw, _secret(), algorithms=['HS256'])
+def bearer_credential(*token_types):
+    header = request.headers.get('Authorization', '')
+    if not header.startswith('Bearer '):
+        raise AuthFailure('missing_token')
+    raw = header[7:].strip()
+    return raw, *credential(raw, token_types)
 
 
 # ─── Decorators ───────────────────────────────────────────────────────────────
@@ -55,7 +31,7 @@ def jwt_required(token_type: str = 'access'):
     Validate the Bearer token in the Authorization header.
     On success:
       - Sets g.mobile_user  (the User ORM object)
-      - Calls login_user(user) so current_user is populated
+      - Populates current_user without a reusable cookie for managed JWTs
       - Calls set_mobile_request_scope(user) so ORM school/year filtering
         is applied for the rest of the request (school_id is taken from the
         server-side User row, never from client-supplied token claims)
@@ -63,30 +39,14 @@ def jwt_required(token_type: str = 'access'):
     def decorator(f):
         @wraps(f)
         def wrapper(*args, **kwargs):
-            header = request.headers.get('Authorization', '')
-            if not header.startswith('Bearer '):
-                return jsonify({'ok': False, 'error': 'missing_token'}), 401
-
-            raw_token = header[7:].strip()
-            try:
-                payload = decode_token(raw_token)
-            except pyjwt.ExpiredSignatureError:
-                return jsonify({'ok': False, 'error': 'token_expired'}), 401
-            except pyjwt.InvalidTokenError:
-                return jsonify({'ok': False, 'error': 'invalid_token'}), 401
-
-            if payload.get('type') != token_type:
-                return jsonify({'ok': False, 'error': 'wrong_token_type'}), 401
-
-            user = db.session.get(
-                User,
-                int(payload['sub']),
-                options=[joinedload(User.role)]
-            )
-            if not user or not user.is_active:
-                return jsonify({'ok': False, 'error': 'user_inactive'}), 401
-
-            login_user(user, remember=False)
+            _, payload, user_id, sid = bearer_credential(token_type)
+            user = authenticate(user_id, sid, payload)
+            if sid is None:
+                login_user(user, remember=False)
+            else:
+                # Flask-Login 0.6.3 caches current_user here for this request.
+                # login_user would also set a reusable Flask session cookie.
+                g._login_user = user
 
             # Set school/year scope from the authenticated User so all subsequent
             # ORM queries in this request receive the correct tenant filters.
@@ -97,6 +57,7 @@ def jwt_required(token_type: str = 'access'):
 
             g.mobile_user    = user
             g.mobile_payload = payload
+            g.mobile_session_id = sid
             return f(*args, **kwargs)
         return wrapper
     return decorator
@@ -246,47 +207,7 @@ def submitted_fcm_token(payload) -> str:
     return token if len(token) <= _FCM_TOKEN_MAX_LEN else ''
 
 
-def unregister_device_token(user: User, token: str) -> None:
-    """Deactivate ONE registration: the authenticated user's row for exactly
-    this token. Never matches by token alone (another user's registration is
-    untouched) and never touches the user's other devices.
-
-    Clears the legacy User.device_token only when it is this same token.
-    Does not commit — the caller owns the transaction.
-    """
-    from app.models import MobileDeviceToken
-
-    if not token:
-        return
-    row = MobileDeviceToken.query.filter_by(user_id=user.id,
-                                            fcm_token=token).first()
-    if row is not None and row.is_active:
-        row.is_active = False
-    if user.device_token == token:
-        user.device_token = None
-
-
-def release_legacy_device_token(user: User, token: str) -> None:
-    """Clear User.device_token = token on every OTHER account.
-
-    An FCM token identifies one app installation, so once ``user`` registers it
-    no previous account may keep it in the legacy single-token field. A bulk
-    UPDATE on purpose: the previous owner may belong to another school, which
-    the request's ORM read scope would hide and the flush guard would refuse.
-    Matches the exact token only. Does not commit.
-    """
-    if not token:
-        return
-    from sqlalchemy import update
-
-    db.session.execute(
-        update(User)
-        .where(User.device_token == token, User.id != user.id)
-        .values(device_token=None)
-        .execution_options(synchronize_session=False))
-
-
-# ─── Response helpers ─────────────────────────────────────────────────────────
+# Response helpers
 
 def ok(**kwargs):
     """Return a standard success JSON response."""

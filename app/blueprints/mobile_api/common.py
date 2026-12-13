@@ -5,18 +5,14 @@ GET  /api/mobile/v1/me               current user profile + school
 POST   /api/mobile/v1/me/device-token  save/update the FCM push token
 DELETE /api/mobile/v1/me/device-token  unregister THIS device's FCM token
 """
-import logging
-
 from flask import g, request
 
-from app.models import db, MobileDeviceToken
-from .utils import (jwt_required, role_required, ok, err, photo_url,
-                    release_legacy_device_token, submitted_fcm_token,
-                    unregister_device_token)
+from app.models import db
+from app.services import mobile_auth_sessions as sessions
+from app.services import mobile_device_ownership as devices
+from .utils import jwt_required, role_required, ok, err, photo_url, submitted_fcm_token
 from app.utils.student_display_photo import student_display_value
 from . import mobile_api_bp
-
-log = logging.getLogger('mecha.mobile.common')
 
 
 @mobile_api_bp.route('/me', methods=['GET'])
@@ -26,7 +22,6 @@ def me():
     """Return the authenticated user's full profile and school details."""
     user      = g.mobile_user
     role_name = user.role.name if user.role else None
-
     # P2: the school block is served from the per-school branding cache
     # (identical field-for-field payload, built by context_cache from the
     # user's OWN server-side school_id; invalidated on school-settings save,
@@ -80,52 +75,18 @@ def update_device_token():
 
     Accepts 'device_token' (Flutter field name) or 'fcm_token' interchangeably.
     """
-    user    = g.mobile_user
     payload = request.get_json(silent=True) or {}
-
-    # Accept both Flutter's 'device_token' and the internal 'fcm_token' key.
-    token = (payload.get('device_token') or payload.get('fcm_token') or '').strip()
+    token = submitted_fcm_token(payload)
     if not token:
         return err('device_token is required')
 
-    platform    = (payload.get('platform') or 'android').strip()[:20]
+    user, session, _ = sessions.locked_identity(g.mobile_user.id, g.mobile_session_id, g.mobile_payload)
+    platform = (payload.get('platform') or 'android').strip()[:20]
     device_name = (payload.get('device_name') or '').strip()[:200] or None
-
-    # Keep the legacy single-token field in sync, and take it off any previous
-    # account that registered this same installation.
-    user.device_token = token
-    release_legacy_device_token(user, token)
+    devices.register(user, session, token, platform=platform, device_name=device_name)
     if payload.get('locale'):
         user.locale = payload['locale'][:10]
-
-    # Upsert into MobileDeviceToken — this is the table send_push_to_user() reads.
-    # Without this, FCM pushes are never delivered because the token is never found.
-    if user.school_id is not None:
-        existing = MobileDeviceToken.query.filter_by(fcm_token=token).first()
-        if existing:
-            if existing.user_id != user.id:
-                log.info('[FCM] device-token reassigned  old_user=%s new_user=%s token=%.16s…',
-                         existing.user_id, user.id, token)
-                existing.user_id   = user.id
-                existing.school_id = user.school_id
-            existing.platform    = platform
-            existing.device_name = device_name
-            existing.touch()
-        else:
-            db.session.add(MobileDeviceToken(
-                user_id     = user.id,
-                school_id   = user.school_id,
-                fcm_token   = token,
-                platform    = platform,
-                device_name = device_name,
-            ))
-    else:
-        log.warning('[FCM] device-token saved to User only — user_id=%s has no school_id', user.id)
-
     db.session.commit()
-    log.warning('[FCM] device-token registered  user_id=%s platform=%s token=%.16s…',
-                user.id, platform, token)
-
     return ok(message='device_token_saved')
 
 
@@ -142,10 +103,10 @@ def delete_device_token():
     200 body — whether it existed, was already inactive or belongs to someone
     else is never revealed. The user's other devices keep their registrations.
     """
-    user  = g.mobile_user
     token = submitted_fcm_token(request.get_json(silent=True))
     if not token:
         return err('fcm_token is required')
-    unregister_device_token(user, token)
+    user, session, _ = sessions.locked_identity(g.mobile_user.id, g.mobile_session_id, g.mobile_payload)
+    devices.unregister(user, session, token)
     db.session.commit()
     return ok()

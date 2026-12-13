@@ -128,10 +128,24 @@ def register_device():
     if not token:
         return jsonify({'ok': False, 'error': 'device_token required'}), 400
 
-    current_user.device_token = token
-    if payload.get('locale'):
-        current_user.locale = payload['locale'][:10]
-    db.session.commit()
+    from sqlalchemy.exc import SQLAlchemyError
+    from app.services.mobile_auth_sessions import AuthFailure, lock_account
+    from app.services.mobile_device_ownership import register
+
+    if len(token) > 512:
+        return jsonify({'ok': False, 'error': 'device_token required'}), 400
+    try:
+        user = lock_account(current_user.id)
+        register(user, None, token, legacy_field_only=True)
+        if payload.get('locale'):
+            user.locale = payload['locale'][:10]
+        db.session.commit()
+    except AuthFailure as exc:
+        db.session.rollback()
+        return jsonify({'ok': False, 'error': exc.error}), exc.status
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({'ok': False, 'error': 'temporarily_unavailable'}), 503
     return jsonify({'ok': True})
 
 

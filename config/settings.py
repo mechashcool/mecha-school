@@ -16,6 +16,17 @@ class Config:
     # Dedicated signing key for mobile JWTs. Falls back to SECRET_KEY when unset
     # so existing deployments keep working, but a distinct key is recommended.
     JWT_SECRET_KEY = os.environ.get('JWT_SECRET_KEY') or None
+    MOBILE_SESSION_ISSUANCE_ENABLED = os.environ.get('MOBILE_SESSION_ISSUANCE_ENABLED') == '1'
+    MOBILE_SESSION_CONVERSION_ENABLED = os.environ.get('MOBILE_SESSION_CONVERSION_ENABLED') == '1'
+    MOBILE_LEGACY_INVALIDATION_ENABLED = os.environ.get('MOBILE_LEGACY_INVALIDATION_ENABLED') == '1'
+    MOBILE_SESSION_ELIGIBLE_USER_IDS = frozenset(
+        value.strip() for value in os.environ.get('MOBILE_SESSION_ELIGIBLE_USER_IDS', '').split(',')
+        if value.strip()
+    )
+    MOBILE_SESSION_RECOVERY_KEY_ID = os.environ.get('MOBILE_SESSION_RECOVERY_KEY_ID')
+    MOBILE_SESSION_RECOVERY_KEYS = os.environ.get('MOBILE_SESSION_RECOVERY_KEYS', '{}')
+    MOBILE_SESSION_RECOVERY_SECONDS = os.environ.get('MOBILE_SESSION_RECOVERY_SECONDS', '900')
+    SQLALCHEMY_ENGINE_OPTIONS = {'hide_parameters': True}
     # Fernet key used to encrypt each school's public registration token at rest
     # so the Super Admin can copy the active link at any time. When unset, a key
     # is derived deterministically from SECRET_KEY (see
@@ -317,6 +328,7 @@ class ProductionConfig(Config):
     #   headroom:          max_overflow covers transient bursts
     # Supabase free tier: 60 direct connections, so 5 × 2 workers = 10 base is safe.
     SQLALCHEMY_ENGINE_OPTIONS = {
+        'hide_parameters': True,
         'pool_pre_ping': True,
         'pool_recycle':  int(os.environ.get('SQLALCHEMY_POOL_RECYCLE',  1800)),
         'pool_size':     int(os.environ.get('SQLALCHEMY_POOL_SIZE',     5)),

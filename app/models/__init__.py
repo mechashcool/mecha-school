@@ -857,6 +857,7 @@ class User(UserMixin, db.Model):
     avatar        = db.Column(db.String(255), nullable=True)
     phone         = db.Column(db.String(30),  nullable=True)
     last_login    = db.Column(db.DateTime, nullable=True)
+    mobile_auth_invalidated_at = db.Column(db.DateTime(timezone=True))
 
     device_token  = db.Column(db.String(512), nullable=True, index=True)
     locale        = db.Column(db.String(10),  default='ar')
@@ -3281,6 +3282,40 @@ class PushNotification(db.Model):
 #  15b. MOBILE DEVICE TOKENS  (FCM tokens registered by the Flutter app)
 # ═════════════════════════════════════════════════════════════════════════════
 
+class MobileAuthSession(db.Model):
+    __tablename__ = 'mobile_auth_sessions'
+    __table_args__ = (
+        db.CheckConstraint('generation > 0', name='ck_mobile_auth_generation'),
+        db.CheckConstraint(
+            'created_at < idle_expires_at AND idle_expires_at <= absolute_expires_at',
+            name='ck_mobile_auth_deadlines',
+        ),
+        db.CheckConstraint(
+            '(legacy_digest IS NULL) = (legacy_expires_at IS NULL)',
+            name='ck_mobile_auth_legacy_pair',
+        ),
+    )
+
+    id = db.Column(db.Uuid, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    account_stamp = db.Column(db.DateTime(timezone=True))
+    generation = db.Column(db.BigInteger, nullable=False)
+    refresh_digest = db.Column(db.LargeBinary(32), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    last_refresh_at = db.Column(db.DateTime(timezone=True))
+    idle_expires_at = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
+    absolute_expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    revoked_at = db.Column(db.DateTime(timezone=True))
+    recovery_source_digest = db.Column(db.LargeBinary(32))
+    recovery_operation_digest = db.Column(db.LargeBinary(32))
+    recovery_expires_at = db.Column(db.DateTime(timezone=True))
+    recovery_key_id = db.Column(db.String(32))
+    recovery_ciphertext = db.Column(db.LargeBinary)
+    legacy_digest = db.Column(db.LargeBinary(32), unique=True)
+    legacy_expires_at = db.Column(db.DateTime(timezone=True))
+
+
 class MobileDeviceToken(db.Model):
     """
     One row per (user, device) pair.  A user may have multiple active devices.
@@ -3303,6 +3338,8 @@ class MobileDeviceToken(db.Model):
                             db.ForeignKey('schools.id', ondelete='CASCADE'),
                             nullable=False, index=True)
     fcm_token   = db.Column(db.String(512), nullable=False, unique=True)
+    owner_session_id = db.Column(db.Uuid)
+    owner_session_created_at = db.Column(db.DateTime(timezone=True))
     platform    = db.Column(db.String(20),  nullable=False, default='android')
     device_name = db.Column(db.String(200), nullable=True)
     is_active   = db.Column(db.Boolean,     nullable=False, default=True)
