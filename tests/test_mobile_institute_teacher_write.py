@@ -18,6 +18,7 @@ Fixture:
 Requires an isolated, approved test database (tests/conftest.py guard).
 """
 import unittest
+from unittest.mock import patch
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
@@ -160,7 +161,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         self._enroll(school, gb1, s3)
         exa0 = self._exam(school, year, ga1, 'EXA0')
         db.session.add(ExamResult(exam_id=exa0.id, student_id=s0.id, school_id=school.id,
-                                  academic_year_id=year.id, marks=40))
+                                  academic_year_id=year.id, marks=40, notes='Private feedback'))
         self._exam(school, year, gb1, 'EXB')
         self._exam(school, year, gax, 'EXI')
         self._hw(school, year, eb, gb1.subject_id, 'HWB', group=gb1)
@@ -247,6 +248,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         resp = self._call('ta', 'POST', f'{API}/institute/exams', json=self._exam_body())
         self.assertEqual(resp.status_code, 201, resp.get_data(as_text=True))
         item = resp.get_json()['exam']
+        self.assertIsNone(item['notes'])
         self.assertEqual((item['group_id'], item['group_name'], item['name'],
                           item['max_score'], item['pass_marks'], item['section_id']),
                          (self.ids['GA1'], 'GA1', 'Quiz 1', 20.0, 10.0, None))
@@ -260,6 +262,58 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         # Sending the group's own subject is fine; a different one is refused.
         self.assertEqual(self._call('ta', 'POST', f'{API}/institute/exams', json=self._exam_body(
             name='Quiz 2', subject_id=self.ids['MATH'])).status_code, 201)
+
+    def test_general_exam_notes_create_read_update_and_clear(self):
+        instructions = 'تعليمات\nSecond line'
+        base = f'{API}/institute/exams'
+        with patch('app.services.async_dispatch.submit') as dispatch:
+            created = self._call('ta', 'POST', base,
+                                 json=self._exam_body(instructions=f' {instructions} '))
+            self.assertEqual(created.status_code, 201)
+            exam = created.get_json()['exam']
+            self.assertEqual(exam['notes'], instructions)
+            detail = f"{base}/{exam['id']}"
+            self.assertEqual(self._call('ta', 'GET', detail).get_json()['exam']['notes'],
+                             instructions)
+            listed = self._call('ta', 'GET', base).get_json()['exams']
+            self.assertEqual({e['id']: e['notes'] for e in listed},
+                             {exam['id']: instructions, self.ids['EXA0']: None})
+            for key, status in (('EXB', 404), ('EXX', 404), ('EXI', 409)):
+                self.assertEqual(self._call('ta', 'PATCH', f"{base}/{self.ids[key]}/notes",
+                                            json={'notes': 'denied'}).status_code, status)
+            for value, expected in ((' changed ', 'changed'), (None, None), ('', None)):
+                response = self._call('ta', 'PATCH', f'{detail}/notes', json={'notes': value})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(),
+                                 {'ok': True, 'exam_id': exam['id'], 'notes': expected})
+            self.assertEqual(self._call('ta', 'PATCH', f"{API}/exams/{exam['id']}/notes",
+                                        json={'notes': 'denied'}).status_code, 404)
+            self.assertEqual(self._call('tc', 'PATCH', f'{detail}/notes',
+                                        json={'notes': 'denied'}).status_code, 404)
+            with patch('app.blueprints.mobile_api.teacher._can_enter_grades',
+                       return_value=False):
+                self.assertEqual(self._call('ta', 'PATCH', f'{detail}/notes',
+                                            json={'notes': 'denied'}).status_code, 403)
+            graded = f"{base}/{self.ids['EXA0']}"
+            before = self._call('ta', 'GET', graded).get_json()
+            self.assertEqual(self._call('ta', 'PATCH', f'{graded}/notes',
+                                        json={'notes': 'For everyone'}).status_code, 200)
+            after = self._call('ta', 'GET', graded).get_json()
+            before['exam']['notes'] = 'For everyone'
+            self.assertEqual(after, before)
+            with self.app.app_context():
+                old_year = db.session.get(AcademicYear, self.ids['year_a'],
+                                          execution_options=OPTS)
+                old_year.is_current = False
+                db.session.flush()
+                db.session.add(AcademicYear(
+                    school_id=old_year.school_id, name='Next year', is_current=True,
+                    start_date=old_year.end_date + timedelta(days=1),
+                    end_date=old_year.end_date + timedelta(days=365)))
+                db.session.commit()
+            self.assertEqual(self._call('ta', 'PATCH', f'{graded}/notes',
+                                        json={'notes': 'denied'}).status_code, 409)
+            dispatch.assert_called_once()
 
     def test_04_exam_create_rejections_write_nothing(self):
         before = self._count(Exam, school_id=self.ids['school_a'])

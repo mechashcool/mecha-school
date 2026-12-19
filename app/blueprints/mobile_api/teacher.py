@@ -17,6 +17,7 @@ GET  /teacher/exams/check-conflict     read-only time-overlap check (section_id,
 GET  /teacher/exams/check-day          read-only same-day exams for a section (section_id, exam_date)
 POST /teacher/exams                    create an exam — accepts title + max_score; validates subject assignment
 GET  /teacher/exams/<id>               exam detail + entered results (subject_id, section_id, title)
+PATCH /teacher/exams/<id>/notes        edit or clear general exam notes
 GET  /teacher/grades                   /teacher/exams window + each exam's results in ONE request
 POST /teacher/exams/<id>/results       bulk-upsert grade entries (accepts score/note or marks/notes)
 GET  /teacher/notifications            notifications feed (paginated)
@@ -29,6 +30,7 @@ GET  /teacher/institute/students/<id>  student profile (only my groups' students
 GET  /teacher/institute/exams          exams of my institute groups (paginated)
 POST /teacher/institute/exams          create an exam for one of my groups
 GET  /teacher/institute/exams/<id>     exam + editable roster + historical results
+PATCH /teacher/institute/exams/<id>/notes   edit or clear general exam notes
 POST /teacher/institute/exams/<id>/results   atomic batch grade entry
 POST /teacher/institute/homework       create homework for one of my groups
 PUT  /teacher/institute/homework/<id>  update my institute homework (PATCH too)
@@ -1474,6 +1476,24 @@ def teacher_update_exam_notes(exam_id):
     if not emp:
         return err('employee_profile_not_found', 404)
 
+    school = g.mobile_user.school
+    if school is not None and school.is_institute:
+        abort(404)
+    year = school.current_year if school else None
+    if not year:
+        return err('no_active_academic_year', 400)
+    exam = (Exam.query.filter_by(id=exam_id, school_id=emp.school_id,
+                                 academic_year_id=year.id, institute_group_id=None)
+            .first())
+    if exam is None:
+        abort(404)
+    _, subjects = _section_subjects(emp, exam.section_id)
+    if not any(subject.id == exam.subject_id for subject in subjects):
+        abort(403)
+    return _save_exam_notes(exam)
+
+
+def _save_exam_notes(exam):
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return err('invalid_json_object')
@@ -1484,16 +1504,7 @@ def teacher_update_exam_notes(exam_id):
     if notes_error:
         return err(notes_error)
 
-    exam = _assert_exam_access(emp, exam_id)
-    school = g.mobile_user.school
-    year = school.current_year if school else None
-    if not year:
-        return err('no_active_academic_year', 400)
-    if (exam.school_id != emp.school_id
-            or exam.academic_year_id != year.id
-            or exam.institute_group_id is not None):
-        abort(404)
-
+    exam_id = exam.id
     exam.notes = notes
     try:
         db.session.commit()
@@ -1501,7 +1512,7 @@ def teacher_update_exam_notes(exam_id):
         db.session.rollback()
         return err('database_error', 500)
 
-    return ok(exam_id=exam.id, notes=exam.notes)
+    return ok(exam_id=exam_id, notes=notes)
 
 
 @mobile_api_bp.route('/teacher/exams/<int:exam_id>', methods=['GET'])
@@ -3663,6 +3674,7 @@ def _institute_exam_item(exam, group_name, subjects, today, result_count=None):
         'exam_date':        exam.exam_date.isoformat() if exam.exam_date else None,
         'max_score':        float(exam.max_marks),
         'pass_marks':       float(exam.pass_marks),
+        'notes':            exam.notes,
         'is_upcoming':      exam.exam_date >= today if exam.exam_date else None,
         'group_id':         exam.institute_group_id,
         'group_name':       group_name,
@@ -3745,6 +3757,11 @@ def teacher_institute_create_exam():
         return err('forbidden', 403)
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return err('invalid_json_object')
+    notes, notes_error = _normalize_exam_notes(data)
+    if notes_error:
+        return err(notes_error)
     name = _text(data, 'name') or _text(data, 'title') or _text(data, 'exam_name')
     if not name:
         return err('required_field_missing: name')
@@ -3793,6 +3810,7 @@ def teacher_institute_create_exam():
         subject_id         = group.subject_id,  # derived, never posted
         section_id         = None,              # never both targets
         institute_group_id = group.id,
+        notes              = notes,
         exam_date          = exam_date,
         max_marks          = max_marks,
         pass_marks         = pass_marks,
@@ -3875,6 +3893,25 @@ def teacher_institute_exam_detail(exam_id):
             'editable':   False,
         } for s, res, label in historical],
     )
+
+
+@mobile_api_bp.route('/teacher/institute/exams/<int:exam_id>/notes', methods=['PATCH'])
+@jwt_required()
+@role_required('teacher')
+def teacher_institute_update_exam_notes(exam_id):
+    _, school, year = _institute_context()
+    if school is None:
+        return err('institute_not_available', 404)
+    if not _can_enter_grades():
+        return err('forbidden', 403)
+    exam, group = _institute_exam_scope(school, exam_id)
+    if exam is None or exam.subject_id != group.subject_id:
+        return err('exam_not_found', 404)
+    if not group.is_active:
+        return err('group_inactive', 409)
+    if exam.academic_year_id != year.id:
+        return err('exam_not_in_current_academic_year', 409)
+    return _save_exam_notes(exam)
 
 
 @mobile_api_bp.route('/teacher/institute/exams/<int:exam_id>/results', methods=['POST'])

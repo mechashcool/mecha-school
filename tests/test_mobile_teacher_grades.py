@@ -506,6 +506,8 @@ class TeacherGradesTest(unittest.TestCase):
                              {'notes': '  Updated instructions  '})
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.get_json()['notes'], 'Updated instructions')
+        self.assertEqual(self._json('t1', 'PATCH', f"{API}/exams/{self.ids['X2']}/notes",
+                                    {'notes': 'no'}).status_code, 403)
         self.assertEqual(self._json('t2', 'PATCH', f'{API}/exams/{exam_id}/notes',
                                     {'notes': 'no'}).status_code, 403)
         self.assertEqual(self._json('tb', 'PATCH', f'{API}/exams/{exam_id}/notes',

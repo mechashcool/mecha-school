@@ -36,7 +36,7 @@ OPTS = {'bypass_tenant_scope': True}
 BASE = '/api/mobile/v1/parent/children'
 
 SCHOOL_EXAM_KEYS = {'id', 'name', 'subject', 'exam_date', 'max_marks',
-                    'pass_marks', 'is_upcoming'}
+                    'pass_marks', 'notes', 'is_upcoming'}
 HW_KEYS = {'id', 'homework_id', 'title', 'subject', 'subject_name', 'teacher_name',
            'grade_name', 'section_name', 'assigned_at', 'publish_date', 'due_date',
            'description', 'status', 'attachment_url', 'attachment_type', 'file_name',
@@ -205,8 +205,10 @@ class InstituteParentMobileTest(unittest.TestCase):
         # Exams
         t = self.today
         ex1 = self._exam(school, year, subj, t + timedelta(days=5), group=g1, name='EX1')
+        ex1.notes = 'Bring a pencil'
         ex2 = self._exam(school, year, subj, t + timedelta(days=5), group=g2, name='EX2')
         ex3 = self._exam(school, year, subj, t - timedelta(days=20), group=g3, name='EX3')
+        ex3.notes = 'Historical instructions'
         ex4 = self._exam(school, year, subj, t - timedelta(days=15), group=g2, name='EX4')
         ex5 = self._exam(school, year, subj, t - timedelta(days=20), group=g5, name='EX5')
         ex0 = self._exam(school, prev, subj0, t + timedelta(days=3), group=g0, name='EX0')
@@ -438,6 +440,7 @@ class InstituteParentMobileTest(unittest.TestCase):
         self.assertEqual([e['id'] for e in body['exams']], [self.ids['ex1']])
         item = body['exams'][0]
         self.assertEqual(set(item), SCHOOL_EXAM_KEYS | GROUP_KEYS)
+        self.assertEqual(item['notes'], 'Bring a pencil')
         self.assertEqual((item['group_id'], item['group_name'], item['name'],
                           item['is_upcoming']), (self.ids['g1'], 'A G1', 'EX1', True))
         forged = self._ok('parent_a', f"{BASE}/{self.ids['stu']}/exams",
@@ -455,6 +458,8 @@ class InstituteParentMobileTest(unittest.TestCase):
                          {self.ids['ex3'], self.ids['ex4']})
         names = {e['id']: e['group_name'] for e in body['exams']}
         self.assertEqual(names[self.ids['ex4']], 'A G2')
+        self.assertEqual({e['id']: e['notes'] for e in body['exams']},
+                         {self.ids['ex3']: 'Historical instructions', self.ids['ex4']: None})
         # Same window validation as the school path.
         bad = self._get('parent_a', f"{BASE}/{self.ids['stu']}/exams",
                         start=(t - timedelta(days=40)).isoformat(), end=t.isoformat())
