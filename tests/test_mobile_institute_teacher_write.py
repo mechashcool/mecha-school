@@ -213,6 +213,8 @@ class InstituteTeacherWriteTest(unittest.TestCase):
                 if uids:
                     db.session.execute(parent_students.delete().where(
                         parent_students.c.user_id.in_(uids)))
+                db.session.execute(teacher_subjects.delete().where(
+                    teacher_subjects.c.section_id.in_(q(Section).with_entities(Section.id).statement)))
                 db.session.execute(Section.__table__.update()
                                    .where(Section.school_id == sid).values(teacher_id=None))
                 for model in (Student, Section, Grade, Subject, Employee, User, AcademicYear):
