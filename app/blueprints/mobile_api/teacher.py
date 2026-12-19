@@ -54,7 +54,7 @@ from decimal import Decimal, InvalidOperation
 
 from flask import abort, g, jsonify, request
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import joinedload
 
 from app.models import (
@@ -199,6 +199,39 @@ def _assert_exam_access(emp: Employee, exam_id: int) -> Exam:
     if not row:
         abort(403)
     return exam
+
+
+_EXAM_NOTE_FIELDS = (
+    'notes', 'note', 'description', 'instructions', 'exam_note', 'teacher_note',
+)
+_EXAM_NOTES_MAX_LENGTH = 2000
+
+
+def _normalize_exam_notes(payload: dict, *, require_canonical: bool = False):
+    """Normalize general exam notes without ever logging their contents.
+
+    Every supplied compatibility alias is type-checked. If aliases conflict,
+    the first present name in _EXAM_NOTE_FIELDS wins, so ``notes`` is canonical
+    and precedence is deterministic.
+    """
+    if require_canonical and 'notes' not in payload:
+        return None, 'required_field_missing: notes'
+
+    present = [name for name in _EXAM_NOTE_FIELDS if name in payload]
+    for name in present:
+        value = payload[name]
+        if value is not None and not isinstance(value, str):
+            return None, f'{name} must be a string or null'
+
+    if not present:
+        return None, None
+
+    value = payload[present[0]]
+    normalized = value.strip() if isinstance(value, str) else None
+    normalized = normalized or None
+    if normalized is not None and len(normalized) > _EXAM_NOTES_MAX_LENGTH:
+        return None, f'notes must not exceed {_EXAM_NOTES_MAX_LENGTH} characters'
+    return normalized, None
 
 
 def _check_exam_conflict(school_id: int, academic_year_id: int, section_id: int,
@@ -1030,7 +1063,7 @@ def teacher_exams():
                 'max_score':       float(e.max_marks),
                 'max_marks':       float(e.max_marks),
                 'pass_marks':      float(e.pass_marks),
-                'notes':           None,
+                'notes':           e.notes,
                 'is_upcoming':     e.exam_date >= today if e.exam_date else None,
                 'result_count':    result_counts.get(e.id, 0),
                 'created_at':      e.created_at.isoformat() if e.created_at else None,
@@ -1247,7 +1280,11 @@ def teacher_create_exam():
     if not emp:
         return err('employee_profile_not_found', 404)
 
-    payload      = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return err('invalid_json_object')
     # Accept 'title' (Flutter spec) or legacy 'exam_name'
     title        = (payload.get('title') or payload.get('exam_name') or '').strip() or None
     section_id   = payload.get('section_id')
@@ -1259,6 +1296,9 @@ def teacher_create_exam():
     exam_type_id = payload.get('exam_type_id')
     exam_time_s  = (payload.get('exam_time') or '').strip() or None
     dur_raw      = payload.get('duration_minutes')
+    notes, notes_error = _normalize_exam_notes(payload)
+    if notes_error:
+        return err(notes_error)
 
     # Per-field validation with spec-format errors
     if not title:
@@ -1371,6 +1411,7 @@ def teacher_create_exam():
         pass_marks       = pass_marks_dec,
         exam_name        = title,
         exam_type_id     = exam_type_id,
+        notes            = notes,
     )
     db.session.add(new_exam)
     db.session.commit()
@@ -1416,13 +1457,52 @@ def teacher_create_exam():
             'max_score':        float(new_exam.max_marks),
             'max_marks':        float(new_exam.max_marks),
             'pass_marks':       float(new_exam.pass_marks),
-            'notes':            None,
+            'notes':            new_exam.notes,
             'created_at':       new_exam.created_at.isoformat() if new_exam.created_at else None,
         },
     ), 201
 
 
 # ─── Exam detail + results ────────────────────────────────────────────────────
+
+@mobile_api_bp.route('/teacher/exams/<int:exam_id>/notes', methods=['PATCH'])
+@jwt_required()
+@role_required('teacher')
+def teacher_update_exam_notes(exam_id):
+    """Update only a school exam's general instructions."""
+    emp = _get_employee()
+    if not emp:
+        return err('employee_profile_not_found', 404)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return err('invalid_json_object')
+    if set(payload) - {'notes'}:
+        return err('only notes may be modified')
+
+    notes, notes_error = _normalize_exam_notes(payload, require_canonical=True)
+    if notes_error:
+        return err(notes_error)
+
+    exam = _assert_exam_access(emp, exam_id)
+    school = g.mobile_user.school
+    year = school.current_year if school else None
+    if not year:
+        return err('no_active_academic_year', 400)
+    if (exam.school_id != emp.school_id
+            or exam.academic_year_id != year.id
+            or exam.institute_group_id is not None):
+        abort(404)
+
+    exam.notes = notes
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return err('database_error', 500)
+
+    return ok(exam_id=exam.id, notes=exam.notes)
+
 
 @mobile_api_bp.route('/teacher/exams/<int:exam_id>', methods=['GET'])
 @jwt_required()
@@ -1474,7 +1554,7 @@ def teacher_exam_detail(exam_id):
             'max_score':        float(exam.max_marks),
             'max_marks':        float(exam.max_marks),
             'pass_marks':       float(exam.pass_marks),
-            'notes':            None,
+            'notes':            exam.notes,
             'created_at':       exam.created_at.isoformat() if exam.created_at else None,
             'total_students':   len(section_students),
             'results_entered':  len(results),

@@ -23,7 +23,7 @@ from app.models import (
 )
 
 EXAM_ITEM_KEYS = {'id', 'name', 'subject', 'exam_date', 'max_marks',
-                  'pass_marks', 'is_upcoming'}
+                  'pass_marks', 'notes', 'is_upcoming'}
 
 
 def _history_windows(today, first_end):
@@ -140,7 +140,8 @@ class ParentHistoryWindowsTest(unittest.TestCase):
                          section_id=section.id, subject_id=subject.id,
                          exam_name=f'{name} {sfx}',
                          exam_date=T - timedelta(days=days_ago),
-                         max_marks=100, pass_marks=50)
+                         max_marks=100, pass_marks=50,
+                         notes=f'General {name}')
                 db.session.add(e)
                 return e
 
@@ -167,7 +168,8 @@ class ParentHistoryWindowsTest(unittest.TestCase):
             def result(e, stu, year, school):
                 db.session.add(ExamResult(exam_id=e.id, student_id=stu.id,
                                           school_id=school.id,
-                                          academic_year_id=year.id, marks=70))
+                                          academic_year_id=year.id, marks=70,
+                                          notes='Private student feedback'))
 
             result(ex['cur_dup'], stu_a1, cur_year, school_a)       # both paths match
             result(ex['other_sec_a2'], stu_a2, cur_year, school_a)  # classmate's result only
@@ -382,6 +384,8 @@ class ParentHistoryWindowsTest(unittest.TestCase):
             self.assertNotIn(self.exam_ids[leaked], ids)
         for item in resp.get_json()['exams']:
             self.assertEqual(set(item), EXAM_ITEM_KEYS)
+            self.assertTrue(item['notes'].startswith('General '))
+            self.assertNotEqual(item['notes'], 'Private student feedback')
             self.assertFalse(item['is_upcoming'])
 
     def test_exams_previous_year_result_proven_only(self):
