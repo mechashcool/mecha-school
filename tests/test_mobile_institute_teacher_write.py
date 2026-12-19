@@ -27,7 +27,7 @@ from app.blueprints.mobile_api.utils import encode_token
 from app.models import (db, AcademicYear, Employee, Exam, ExamResult, Grade, Homework,
                         InstituteGroupEnrollment, InstituteStudyGroup, Notification,
                         PushNotification, Role, School, Section, Student, Subject,
-                        User, parent_students)
+                        User, parent_students, teacher_subjects)
 
 OPTS = {'bypass_tenant_scope': True}
 API = '/api/mobile/v1/teacher'
@@ -196,6 +196,8 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         db.session.add(sec)
         db.session.flush()
         self.ids['sec_c'] = sec.id
+        db.session.execute(teacher_subjects.insert().values(
+            employee_id=ec.id, section_id=sec.id, subject_id=subj.id))
         self._hw(school, year, ec, subj.id, 'HWC', section=sec)
 
     def tearDown(self):
@@ -510,7 +512,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         self.assertEqual(set(resp.get_json()['homework']),
                          {'id', 'title', 'description', 'section_id', 'section_name',
                           'grade_name', 'subject_id', 'subject_name', 'due_date',
-                          'attachment_url', 'attachment_name', 'attachment_type'})
+                          'attachment_url', 'attachment_name', 'attachment_type', 'images'})
         hw = self._row(Homework, 'HWC')
         self.assertEqual((hw.title, hw.section_id, hw.institute_group_id),
                          ('HWC v2', self.ids['sec_c'], None))

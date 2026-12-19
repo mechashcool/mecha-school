@@ -558,7 +558,7 @@ class InstituteParentMobileTest(unittest.TestCase):
         self.assertEqual(hw['section'], 'A')
         self.assertEqual([h['id'] for h in hw['homework']], [self.ids['hwc']])
         item = hw['homework'][0]
-        self.assertEqual(set(item), HW_KEYS)
+        self.assertEqual(set(item), HW_KEYS | {'images'})
         self.assertEqual((item['section_name'], item['grade_name'], item['teacher_name'],
                           item['status'], item['submitted_status'], item['is_pdf']),
                          ('A', f'G1 {self.sfx}', 'Teacher C', 'active', 'not_submitted', False))
