@@ -312,7 +312,7 @@ class InstituteTeacherReadTest(unittest.TestCase):
         self.assertEqual(set(school), {'ok', 'total', 'limit', 'offset', 'homework'})
         self.assertEqual([h['id'] for h in school['homework']], [self.ids['hwc']])
         item = school['homework'][0]
-        self.assertEqual(set(item), SCHOOL_HW_KEYS)            # no group keys at all
+        self.assertEqual(set(item), SCHOOL_HW_KEYS | {'images'})
         self.assertEqual((item['section_id'], item['section'], item['grade'],
                           item['display_name']),
                          (self.ids['sec_c'], 'A', self.ids['grade_c'],

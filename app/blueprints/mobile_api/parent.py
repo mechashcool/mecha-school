@@ -544,6 +544,7 @@ def _parent_exam_item(e: Exam, today: date) -> dict:
         'exam_date':   e.exam_date.isoformat() if e.exam_date else None,
         'max_marks':   float(e.max_marks),
         'pass_marks':  float(e.pass_marks),
+        'notes':       e.notes,
         'is_upcoming': e.exam_date >= today if e.exam_date else None,
     }
 

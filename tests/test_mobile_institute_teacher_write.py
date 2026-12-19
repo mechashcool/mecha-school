@@ -18,6 +18,7 @@ Fixture:
 Requires an isolated, approved test database (tests/conftest.py guard).
 """
 import unittest
+from unittest.mock import patch
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
@@ -26,7 +27,7 @@ from app.blueprints.mobile_api.utils import encode_token
 from app.models import (db, AcademicYear, Employee, Exam, ExamResult, Grade, Homework,
                         InstituteGroupEnrollment, InstituteStudyGroup, Notification,
                         PushNotification, Role, School, Section, Student, Subject,
-                        User, parent_students)
+                        User, parent_students, teacher_subjects)
 
 OPTS = {'bypass_tenant_scope': True}
 API = '/api/mobile/v1/teacher'
@@ -160,7 +161,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         self._enroll(school, gb1, s3)
         exa0 = self._exam(school, year, ga1, 'EXA0')
         db.session.add(ExamResult(exam_id=exa0.id, student_id=s0.id, school_id=school.id,
-                                  academic_year_id=year.id, marks=40))
+                                  academic_year_id=year.id, marks=40, notes='Private feedback'))
         self._exam(school, year, gb1, 'EXB')
         self._exam(school, year, gax, 'EXI')
         self._hw(school, year, eb, gb1.subject_id, 'HWB', group=gb1)
@@ -195,6 +196,8 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         db.session.add(sec)
         db.session.flush()
         self.ids['sec_c'] = sec.id
+        db.session.execute(teacher_subjects.insert().values(
+            employee_id=ec.id, section_id=sec.id, subject_id=subj.id))
         self._hw(school, year, ec, subj.id, 'HWC', section=sec)
 
     def tearDown(self):
@@ -210,6 +213,8 @@ class InstituteTeacherWriteTest(unittest.TestCase):
                 if uids:
                     db.session.execute(parent_students.delete().where(
                         parent_students.c.user_id.in_(uids)))
+                db.session.execute(teacher_subjects.delete().where(
+                    teacher_subjects.c.section_id.in_(q(Section).with_entities(Section.id).statement)))
                 db.session.execute(Section.__table__.update()
                                    .where(Section.school_id == sid).values(teacher_id=None))
                 for model in (Student, Section, Grade, Subject, Employee, User, AcademicYear):
@@ -247,6 +252,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         resp = self._call('ta', 'POST', f'{API}/institute/exams', json=self._exam_body())
         self.assertEqual(resp.status_code, 201, resp.get_data(as_text=True))
         item = resp.get_json()['exam']
+        self.assertIsNone(item['notes'])
         self.assertEqual((item['group_id'], item['group_name'], item['name'],
                           item['max_score'], item['pass_marks'], item['section_id']),
                          (self.ids['GA1'], 'GA1', 'Quiz 1', 20.0, 10.0, None))
@@ -260,6 +266,58 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         # Sending the group's own subject is fine; a different one is refused.
         self.assertEqual(self._call('ta', 'POST', f'{API}/institute/exams', json=self._exam_body(
             name='Quiz 2', subject_id=self.ids['MATH'])).status_code, 201)
+
+    def test_general_exam_notes_create_read_update_and_clear(self):
+        instructions = 'تعليمات\nSecond line'
+        base = f'{API}/institute/exams'
+        with patch('app.services.async_dispatch.submit') as dispatch:
+            created = self._call('ta', 'POST', base,
+                                 json=self._exam_body(instructions=f' {instructions} '))
+            self.assertEqual(created.status_code, 201)
+            exam = created.get_json()['exam']
+            self.assertEqual(exam['notes'], instructions)
+            detail = f"{base}/{exam['id']}"
+            self.assertEqual(self._call('ta', 'GET', detail).get_json()['exam']['notes'],
+                             instructions)
+            listed = self._call('ta', 'GET', base).get_json()['exams']
+            self.assertEqual({e['id']: e['notes'] for e in listed},
+                             {exam['id']: instructions, self.ids['EXA0']: None})
+            for key, status in (('EXB', 404), ('EXX', 404), ('EXI', 409)):
+                self.assertEqual(self._call('ta', 'PATCH', f"{base}/{self.ids[key]}/notes",
+                                            json={'notes': 'denied'}).status_code, status)
+            for value, expected in ((' changed ', 'changed'), (None, None), ('', None)):
+                response = self._call('ta', 'PATCH', f'{detail}/notes', json={'notes': value})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(),
+                                 {'ok': True, 'exam_id': exam['id'], 'notes': expected})
+            self.assertEqual(self._call('ta', 'PATCH', f"{API}/exams/{exam['id']}/notes",
+                                        json={'notes': 'denied'}).status_code, 404)
+            self.assertEqual(self._call('tc', 'PATCH', f'{detail}/notes',
+                                        json={'notes': 'denied'}).status_code, 404)
+            with patch('app.blueprints.mobile_api.teacher._can_enter_grades',
+                       return_value=False):
+                self.assertEqual(self._call('ta', 'PATCH', f'{detail}/notes',
+                                            json={'notes': 'denied'}).status_code, 403)
+            graded = f"{base}/{self.ids['EXA0']}"
+            before = self._call('ta', 'GET', graded).get_json()
+            self.assertEqual(self._call('ta', 'PATCH', f'{graded}/notes',
+                                        json={'notes': 'For everyone'}).status_code, 200)
+            after = self._call('ta', 'GET', graded).get_json()
+            before['exam']['notes'] = 'For everyone'
+            self.assertEqual(after, before)
+            with self.app.app_context():
+                old_year = db.session.get(AcademicYear, self.ids['year_a'],
+                                          execution_options=OPTS)
+                old_year.is_current = False
+                db.session.flush()
+                db.session.add(AcademicYear(
+                    school_id=old_year.school_id, name='Next year', is_current=True,
+                    start_date=old_year.end_date + timedelta(days=1),
+                    end_date=old_year.end_date + timedelta(days=365)))
+                db.session.commit()
+            self.assertEqual(self._call('ta', 'PATCH', f'{graded}/notes',
+                                        json={'notes': 'denied'}).status_code, 409)
+            dispatch.assert_called_once()
 
     def test_04_exam_create_rejections_write_nothing(self):
         before = self._count(Exam, school_id=self.ids['school_a'])
@@ -456,7 +514,7 @@ class InstituteTeacherWriteTest(unittest.TestCase):
         self.assertEqual(set(resp.get_json()['homework']),
                          {'id', 'title', 'description', 'section_id', 'section_name',
                           'grade_name', 'subject_id', 'subject_name', 'due_date',
-                          'attachment_url', 'attachment_name', 'attachment_type'})
+                          'attachment_url', 'attachment_name', 'attachment_type', 'images'})
         hw = self._row(Homework, 'HWC')
         self.assertEqual((hw.title, hw.section_id, hw.institute_group_id),
                          ('HWC v2', self.ids['sec_c'], None))

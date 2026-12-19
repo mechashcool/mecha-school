@@ -3010,6 +3010,9 @@ class Exam(db.Model):
     duration_minutes = db.Column(db.Integer, nullable=True)
     max_marks        = db.Column(db.Numeric(6, 2), nullable=False, default=100)
     pass_marks       = db.Column(db.Numeric(6, 2), nullable=False, default=50)
+    # General instructions for the whole exam. Per-student feedback remains
+    # exclusively in ExamResult.notes.
+    notes            = db.Column(db.Text, nullable=True)
     created_at       = db.Column(db.DateTime, default=datetime.utcnow)
 
     exam_type     = db.relationship('ExamType',     backref='exams')

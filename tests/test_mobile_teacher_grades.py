@@ -32,6 +32,7 @@ Requires an isolated, approved test database (tests/conftest.py guard).
 """
 import time
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 from uuid import uuid4
 
@@ -164,6 +165,7 @@ class TeacherGradesTest(unittest.TestCase):
         so = self._add(Section(name='O', grade_id=grade0.id, school_id=school.id,
                                academic_year_id=ya0.id, teacher_id=e1.id))
         db.session.execute(teacher_subjects.insert(), [
+            {'employee_id': e1.id, 'subject_id': math.id, 'section_id': s1.id},
             {'employee_id': e1.id, 'subject_id': math.id, 'section_id': s2.id},
             {'employee_id': e1.id, 'subject_id': math0.id, 'section_id': so.id},
         ])
@@ -249,6 +251,11 @@ class TeacherGradesTest(unittest.TestCase):
     def _get(self, user_key, path, **params):
         return self.app.test_client().get(
             path, query_string=params,
+            headers={'Authorization': f'Bearer {self._token(user_key)}'})
+
+    def _json(self, user_key, method, path, data):
+        return self.app.test_client().open(
+            path, method=method, json=data,
             headers={'Authorization': f'Bearer {self._token(user_key)}'})
 
     def _ok(self, user_key, path, **params):
@@ -434,6 +441,93 @@ class TeacherGradesTest(unittest.TestCase):
             verbs += [s.lstrip().split(None, 1)[0].upper() for s in stmts]
         self.assertTrue(verbs)
         self.assertEqual([v for v in verbs if v in ('INSERT', 'UPDATE', 'DELETE')], [])
+
+    def test_school_exam_general_notes_create_read_and_validation(self):
+        base = {
+            'title': 'Notes exam', 'section_id': self.ids['sec_s1'],
+            'subject_id': self.ids['math'],
+            'exam_date': (self.today + timedelta(days=20)).isoformat(),
+            'max_score': 20,
+        }
+        aliases = ('notes', 'note', 'description', 'instructions',
+                   'exam_note', 'teacher_note')
+        with mock.patch('app.services.async_dispatch.submit') as submit:
+            created = []
+            for index, alias in enumerate(aliases):
+                text = '  تعليمات عربية\nSecond line  '
+                payload = dict(base, title=f'Alias {index}', **{alias: text})
+                response = self._json('t1', 'POST', f'{API}/exams', payload)
+                self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+                exam = response.get_json()['exam']
+                self.assertEqual(exam['notes'], 'تعليمات عربية\nSecond line')
+                created.append(exam['id'])
+            self.assertEqual(submit.call_count, len(aliases))
+
+            repeated = self._json('t1', 'POST', f'{API}/exams', dict(
+                base, title='Repeated', notes='same', note='same', description='same'))
+            self.assertEqual(repeated.status_code, 201)
+            self.assertEqual(repeated.get_json()['exam']['notes'], 'same')
+
+            precedence = self._json('t1', 'POST', f'{API}/exams', dict(
+                base, title='Precedence', notes='canonical', note='legacy'))
+            self.assertEqual(precedence.status_code, 201)
+            self.assertEqual(precedence.get_json()['exam']['notes'], 'canonical')
+
+            for title, extra in (('Absent', {}), ('Empty', {'notes': '  \n '})):
+                response = self._json('t1', 'POST', f'{API}/exams',
+                                      dict(base, title=title, **extra))
+                self.assertEqual(response.status_code, 201)
+                self.assertIsNone(response.get_json()['exam']['notes'])
+
+        for bad in (123, True, [], {}):
+            response = self._json('t1', 'POST', f'{API}/exams',
+                                  dict(base, title='Invalid', notes=bad))
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self._json('t1', 'POST', f'{API}/exams', dict(
+            base, title='Too long', notes='x' * 2001)).status_code, 400)
+
+        listing = self._ok('t1', f'{API}/exams')
+        listed = next(e for e in listing['exams'] if e['id'] == created[0])
+        self.assertEqual(listed['notes'], 'تعليمات عربية\nSecond line')
+        detail = self._ok('t1', f'{API}/exams/{created[0]}')
+        self.assertEqual(detail['exam']['notes'], listed['notes'])
+
+    def test_school_exam_notes_patch_authorization_and_data_integrity(self):
+        exam_id = self.ids['X1']
+        with self.app.app_context():
+            exam = db.session.get(Exam, exam_id, execution_options=OPTS)
+            before = (exam.exam_date, exam.max_marks, exam.pass_marks, exam.subject_id,
+                      exam.section_id)
+            result = (ExamResult.query.execution_options(**OPTS)
+                      .filter_by(exam_id=exam_id, student_id=self.ids['s1a']).one())
+            result_before = (result.marks, result.notes)
+
+        updated = self._json('t1', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                             {'notes': '  Updated instructions  '})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.get_json()['notes'], 'Updated instructions')
+        self.assertEqual(self._json('t1', 'PATCH', f"{API}/exams/{self.ids['X2']}/notes",
+                                    {'notes': 'no'}).status_code, 403)
+        self.assertEqual(self._json('t2', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                                    {'notes': 'no'}).status_code, 403)
+        self.assertEqual(self._json('tb', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                                    {'notes': 'no'}).status_code, 404)
+        self.assertEqual(self._json('t1', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                                    {}).status_code, 400)
+        self.assertEqual(self._json('t1', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                                    {'notes': 'x', 'max_marks': 1}).status_code, 400)
+
+        cleared = self._json('t1', 'PATCH', f'{API}/exams/{exam_id}/notes',
+                             {'notes': ''})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(cleared.get_json()['notes'])
+        with self.app.app_context():
+            exam = db.session.get(Exam, exam_id, execution_options=OPTS)
+            self.assertEqual((exam.exam_date, exam.max_marks, exam.pass_marks,
+                              exam.subject_id, exam.section_id), before)
+            result = (ExamResult.query.execution_options(**OPTS)
+                      .filter_by(exam_id=exam_id, student_id=self.ids['s1a']).one())
+            self.assertEqual((result.marks, result.notes), result_before)
 
     # ── 7. performance: bounded statement count ──────────────────────────────
 
